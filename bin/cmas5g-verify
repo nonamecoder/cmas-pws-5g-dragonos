@@ -1,0 +1,78 @@
+#!/bin/bash
+# cmas5g-verify — check that the PWS broadcast is actually on air:
+#   1. gNB process is running with the generated config
+#   2. N2 connected to the AMF
+#   3. the DU packed the warning message into SIBs
+#   4. (optional, with adb) the phone is camped on the cell
+# Sections that read the gNB logs/config are gated on a LIVE gNB (running pid
+# or a stdout log touched in the last 60 s); older output is labelled
+# '(stale, from last run)' instead of looking like a live result.
+set -u
+. "$(dirname "$(readlink -f "$0")")/cmas5g-common"
+case "${1:-}" in
+  -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
+esac
+
+rc=0
+
+echo "== gNB process =="
+if cmas_gnb_pid >/dev/null; then
+  echo "  ocudu-gnb running, pid $(cmas_gnb_pid)"
+  tr '\0' ' ' < /proc/"$(cmas_gnb_pid)"/cmdline; echo
+else
+  echo "  NOT RUNNING"; rc=1
+fi
+
+# live = gNB pid present, or the stdout log was written within the last 60 s
+# (covers the brief window between start and pid discovery); anything older is
+# last-run residue and must not be reported as current.
+gnb_live=0
+if cmas_gnb_pid >/dev/null; then
+  gnb_live=1
+elif [ -f "$CMAS_GNB_STDOUT" ]; then
+  mtime=$(stat -c %Y "$CMAS_GNB_STDOUT" 2>/dev/null || echo 0)
+  [ $(( $(date +%s) - mtime )) -lt 60 ] && gnb_live=1
+fi
+
+echo "== N2 / cell =="
+if grep -q "N2: Connection to AMF" "$CMAS_GNB_STDOUT" 2>/dev/null; then
+  if [ "$gnb_live" -eq 1 ]; then
+    grep "N2: Connection to AMF" "$CMAS_GNB_STDOUT" | tail -1
+    grep -E "^Cell " "$CMAS_GNB_STDOUT" | tail -1
+  else
+    echo "  gNB not running — last-run output follows (stale, from last run):"
+    grep "N2: Connection to AMF" "$CMAS_GNB_STDOUT" | tail -1 | sed 's/^/  /'
+    grep -E "^Cell " "$CMAS_GNB_STDOUT" | tail -1 | sed 's/^/  /'
+  fi
+elif [ "$gnb_live" -eq 1 ]; then
+  echo "  no N2 connection found in $CMAS_GNB_STDOUT"; rc=1
+else
+  echo "  no N2 connection in $CMAS_GNB_STDOUT (gNB not running)"
+fi
+
+echo "== alert config in use =="
+if [ -f "$CMAS_ACTIVE_CFG" ]; then
+  [ "$gnb_live" -eq 1 ] || echo "  (gNB not running — stale, from last run)"
+  grep -E "message_id|serial_num|warning_type|sib_mapping" "$CMAS_ACTIVE_CFG" | sed 's/^/  /'
+else
+  echo "  no active config at $CMAS_ACTIVE_CFG"; rc=1
+fi
+
+echo "== DU SIB activity (gnb log) =="
+if [ -f "$CMAS_GNB_LOG" ]; then
+  [ "$gnb_live" -eq 1 ] || echo "  (gNB not running — stale, from last run)"
+  grep -aE "SIB|sib" "$CMAS_GNB_LOG" | grep -aiE "pack|warning|sib6|sib7|sib8|schedule" | tail -5 | sed 's/^/  /' || \
+    echo "  (no explicit SIB6/7/8 log lines at this log level — normal; check the phone)"
+else
+  echo "  no gNB log at $CMAS_GNB_LOG"
+fi
+
+echo "== phone (adb, optional) =="
+if command -v adb >/dev/null 2>&1 && adb devices 2>/dev/null | grep -qw device; then
+  adb shell dumpsys telephony.registry 2>/dev/null | grep -oE "mDataRegState=[0-9]\([A-Z_]+\)|mMcc = [0-9]+ mMnc = [0-9]+" | head -2 | sed 's/^/  /'
+  echo "  -> if camped, the phone should pop the alert as soon as it reads SIB8 (idle is enough)."
+else
+  echo "  no adb device — skip"
+fi
+
+exit $rc

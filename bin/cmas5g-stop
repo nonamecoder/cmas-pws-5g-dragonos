@@ -1,0 +1,10 @@
+#!/bin/bash
+# cmas5g-stop — stop the PWS broadcast (stops the gNB by pidfile and the
+# HackRF bridge; Ella Core keeps running).
+set -u
+. "$(dirname "$(readlink -f "$0")")/cmas5g-common"
+case "${1:-}" in
+  -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
+esac
+cmas_need_root "$@"
+cmas_stop_gnb

@@ -1,0 +1,21 @@
+#!/bin/bash
+# cmas5g-generate-bin — generate a HackRF-playable .bin file from OCUDU ZMQ output.
+#
+# Usage:
+#   cmas5g-generate-bin
+#   cmas5g-generate-bin "message text"
+#   cmas5g-generate-bin "message text" 30
+#   cmas5g-generate-bin --band n28 --bw 10 "message text"
+#
+# Thin wrapper around scripts/generate_hackrf_bin.sh.
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+
+# Re-exec under sudo if not root.
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo -E "$0" "$@"
+fi
+
+exec "$SCRIPT_DIR/../scripts/generate_hackrf_bin.sh" "$@"

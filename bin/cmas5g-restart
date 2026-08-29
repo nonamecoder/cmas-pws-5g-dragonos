@@ -1,0 +1,28 @@
+#!/bin/bash
+# cmas5g-restart — restart the gNB with the last generated alert config
+# (or a fresh one via: cmas5g-restart -t TYPE -m "text" [-s SERIAL]).
+# With no active config (e.g. /tmp was wiped by a reboot) it falls back to
+# 'cmas5g-start' with no args, which replays the saved state.
+set -u
+. "$(dirname "$(readlink -f "$0")")/cmas5g-common"
+case "${1:-}" in
+  -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
+esac
+
+cmas_need_root "$@"
+
+CMAS_BIN="$(dirname "$(readlink -f "$0")")"
+if [ $# -gt 0 ]; then
+  exec "$CMAS_BIN/cmas5g-start" "$@"
+fi
+
+if [ ! -f "$CMAS_ACTIVE_CFG" ]; then
+  cmas_info "no active config at $CMAS_ACTIVE_CFG (reboot?) — falling back to cmas5g-start (saved-state replay)"
+  exec "$CMAS_BIN/cmas5g-start"
+fi
+cmas_ensure_netns || exit 1
+cmas_ensure_ella  || exit 1
+cmas_stop_gnb
+# cmas_start_gnb relaunches the UL feeder and the HackRF bridge itself when
+# the active config is a ZMQ one (feeder before gNB, bridge right after).
+cmas_start_gnb "$CMAS_ACTIVE_CFG" || exit 1

@@ -1,0 +1,195 @@
+#!/bin/bash
+# cmas5g-start — generate a PWS alert config and start the 5G gNB broadcasting it.
+#
+# Usage:
+#   cmas5g-start                        # use saved state (menu default)
+#   cmas5g-start -t TYPE -m "text" [-s auto|0xSERIAL]
+#                [-b n3|n28|n41|n77|n78] [-a DL_ARFCN] [-w BW] [-p PLMN]
+#                [--rf-mode uhd|zmq] [--clock auto|internal|external|gpsdo]
+#                [--device-args "type=..."] [--tx-gain dB] [--rx-gain dB] [-y]
+# Types: presidential extreme severe amber test exercise publicsafety
+#        etws-quake etws-tsunami etws-quaketsunami etws-test
+#
+# RF gate: starting the gNB transmits.  On a TTY you must type YES; bypass
+# non-interactively with -y/--yes or CMAS_ASSUME_CAGE=1.  zmq with no HackRF
+# attached radiates nothing and auto-passes the gate.
+# --device-args replaces the whole UHD device_args string (env:
+# CMAS_UHD_DEVICE_ARGS; e.g. "type=ant" for ANTSDR).  Gains default to
+# 70/40 (raise to 80/50 for B210 bench use; zmq is always 0/0).
+
+set -u
+. "$(dirname "$(readlink -f "$0")")/cmas5g-common"
+
+TYPE=""
+MSG=""
+SERIAL="auto"
+BAND=""
+BAND_WAS_SET=0
+DL_ARFCN=""
+BW=""
+SCS=""
+SRATE=""
+PLMN=""
+RF_MODE=""
+CLOCK=""
+DEVICE_ARGS=""
+TX_GAIN=""
+RX_GAIN=""
+ASSUME_YES=0
+
+# print the leading comment block (lines 2 up to the first non-comment line)
+usage()     { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0; }
+usage_err() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0" >&2; exit 2; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -t|--type)     TYPE="$2"; shift 2 ;;
+    -m|--message)  MSG="$2"; shift 2 ;;
+    -s|--serial)   SERIAL="$2"; shift 2 ;;
+    -b|--band)     BAND="$2"; BAND_WAS_SET=1; shift 2 ;;
+    -a|--arfcn)    DL_ARFCN="$2"; shift 2 ;;
+    -w|--bw)       BW="$2"; shift 2 ;;
+    --scs)         SCS="$2"; shift 2 ;;
+    --srate)       SRATE="$2"; shift 2 ;;
+    -p|--plmn)     PLMN="$2"; shift 2 ;;
+    --rf-mode)     RF_MODE="$2"; shift 2 ;;
+    --clock)       CLOCK="$2"; shift 2 ;;
+    --device-args) DEVICE_ARGS="$2"; shift 2 ;;
+    --tx-gain)     TX_GAIN="$2"; shift 2 ;;
+    --rx-gain)     RX_GAIN="$2"; shift 2 ;;
+    -y|--yes)      ASSUME_YES=1; shift ;;
+    -h|--help)     usage ;;
+    *) cmas_err "unknown arg: $1"; usage_err ;;
+  esac
+done
+
+# need root before touching the state dir (/var/lib/cmas-pws-5g)
+cmas_need_root "$@"
+
+# fall back to saved state for anything not given
+state_init
+[ -n "$TYPE" ]        || TYPE="$(state_get TYPE)"
+[ -n "$MSG" ]         || MSG="$(state_get MESSAGE)"
+[ -n "$BAND" ]        || BAND="$(state_get BAND)"
+[ -n "$BW" ]          || BW="$(state_get BW)"
+[ -n "$PLMN" ]        || PLMN="$(state_get PLMN)"
+[ -n "$RF_MODE" ]     || RF_MODE="$(state_get RF_MODE)"
+[ -n "$CLOCK" ]       || CLOCK="$(state_get CLOCK)"
+[ -n "$DEVICE_ARGS" ] || DEVICE_ARGS="$(state_get DEVICE_ARGS)"
+[ -n "$TX_GAIN" ]     || TX_GAIN="$(state_get TX_GAIN)"
+[ -n "$RX_GAIN" ]     || RX_GAIN="$(state_get RX_GAIN)"
+
+# If the user explicitly changed band but did not specify dependent params,
+# reset them to band defaults instead of inheriting stale saved-state values.
+if [ "$BAND_WAS_SET" -eq 1 ]; then
+  [ -n "$DL_ARFCN" ] || DL_ARFCN="$(cmas5g_band_default_arfcn "$BAND")"
+  [ -n "$SCS" ]      || SCS="$(cmas5g_default_scs "$BAND")"
+  [ -n "$SRATE" ]    || SRATE="$(cmas5g_default_srate "$BAND" "$BW")"
+else
+  [ -n "$DL_ARFCN" ] || DL_ARFCN="$(state_get DL_ARFCN)"
+  [ -n "$SCS" ]      || SCS="$(state_get SCS)"
+  [ -n "$SRATE" ]    || SRATE="$(state_get SRATE)"
+fi
+
+[ -n "$TYPE" ] && [ -n "$MSG" ] || { cmas_err "need -t TYPE and -m MSG (nothing usable in saved state)"; usage_err; }
+
+# ---- validate EVERYTHING first; nothing is persisted before this point ----
+if ! cmas5g_rf_mode_valid "$RF_MODE"; then
+  cmas_err "invalid --rf-mode '$RF_MODE' (uhd|zmq)"
+  exit 1
+fi
+case "$CLOCK" in
+  auto|""|internal|external|gpsdo) ;;
+  *) cmas_err "invalid clock '$CLOCK' (auto|internal|external|gpsdo)"; exit 1 ;;
+esac
+if ! cmas5g_bw_valid "$BAND" "$BW"; then
+  cmas_err "bandwidth $BW MHz not supported for $BAND"
+  exit 1
+fi
+if ! cmas5g_arfcn_valid "$BAND" "$DL_ARFCN"; then
+  cmas_err "dl_arfcn $DL_ARFCN invalid for $BAND"
+  exit 1
+fi
+if ! cmas5g_plmn_valid "$PLMN"; then
+  cmas_err "PLMN '$PLMN' must be 5 digits"
+  exit 1
+fi
+if [ "$RF_MODE" = "zmq" ] && ! cmas5g_zmq_bw_ok "$BAND" "$BW"; then
+  cmas_err "ZMQ/HackRF mode does not support ${BAND} ${BW} MHz (max $(cmas5g_band_zmq_max_bw "$BAND") MHz)"
+  exit 1
+fi
+if [ -n "$DEVICE_ARGS" ]; then
+  case "$DEVICE_ARGS" in
+    *type=*) ;;
+    *) cmas_err "--device-args must contain 'type=' (e.g. 'type=b200,...' or 'type=ant')"; exit 1 ;;
+  esac
+fi
+case "$TX_GAIN" in ''|*[!0-9.]*) cmas_err "invalid --tx-gain '$TX_GAIN' (numeric dB)"; exit 1 ;; esac
+case "$RX_GAIN" in ''|*[!0-9.]*) cmas_err "invalid --rx-gain '$RX_GAIN' (numeric dB)"; exit 1 ;; esac
+
+GEN_ARGS=(
+  -t "$TYPE"
+  -m "$MSG"
+  -s "$SERIAL"
+  --band "$BAND"
+  --dl-arfcn "$DL_ARFCN"
+  --bw "$BW"
+  --scs "$SCS"
+  --srate "$SRATE"
+  --plmn "$PLMN"
+  --rf-mode "$RF_MODE"
+  -o "$CMAS_ACTIVE_CFG"
+)
+# "auto" = let the generator/device pick the clock (B210 default: internal)
+case "$CLOCK" in
+  auto|"") ;;
+  *) GEN_ARGS+=(--clock "$CLOCK") ;;
+esac
+# device_args override applies whenever set (the generator warns if zmq
+# ignores it); gains only matter for uhd — zmq is always 0/0
+[ -n "$DEVICE_ARGS" ] && GEN_ARGS+=(--device-args "$DEVICE_ARGS")
+[ "$RF_MODE" = "uhd" ] && GEN_ARGS+=(--tx-gain "$TX_GAIN" --rx-gain "$RX_GAIN")
+
+if ! python3 "$CMAS_HOME/scripts/gen_cmas_config.py" "${GEN_ARGS[@]}"; then
+  cmas_err "config generation failed — saved state left untouched"
+  exit 1
+fi
+
+# The generator succeeded: only NOW persist as the new current state, so a bad
+# flag can never poison /var/lib/cmas-pws-5g/state and wedge later runs.
+state_set TYPE "$TYPE"
+state_set MESSAGE "$MSG"
+state_set BAND "$BAND"
+state_set DL_ARFCN "$DL_ARFCN"
+state_set BW "$BW"
+state_set SCS "$SCS"
+state_set SRATE "$SRATE"
+state_set PLMN "$PLMN"
+state_set RF_MODE "$RF_MODE"
+state_set CLOCK "$CLOCK"
+state_set DEVICE_ARGS "$DEVICE_ARGS"
+state_set TX_GAIN "$TX_GAIN"
+state_set RX_GAIN "$RX_GAIN"
+
+# RF gate: nothing has radiated yet; from here on it will.
+cmas_confirm_rf "$RF_MODE" "$ASSUME_YES" || exit 1
+
+cmas_ensure_netns || exit 1
+cmas_ensure_ella  || exit 1
+
+if cmas_gnb_pid >/dev/null; then
+  cmas_info "gNB already running — restarting with the new alert"
+  cmas_stop_gnb || exit 1
+fi
+
+# stop any stale HackRF bridge / UL feeder before starting (pidfile-based)
+cmas_stop_hackrf_bridge
+cmas_stop_ul_feeder
+
+# cmas_start_gnb launches the UL feeder before the gNB and the HackRF bridge
+# immediately after (ZMQ configs only), so the alert goes out in one step.
+cmas_start_gnb "$CMAS_ACTIVE_CFG" || exit 1
+
+log_cmd "start type=$TYPE serial=$SERIAL band=$BAND arfcn=$DL_ARFCN bw=${BW}MHz srate=$SRATE plmn=$PLMN rf=$RF_MODE tx_gain=$TX_GAIN rx_gain=$RX_GAIN msg=\"$MSG\""
+cmas_info "alert on air: $(cmas5g_type_label "$TYPE") ($(cmas5g_band_name "$BAND"), $(cmas5g_arfcn_mhz "$DL_ARFCN") MHz)"
+cmas_info "verify with: cmas5g-verify"

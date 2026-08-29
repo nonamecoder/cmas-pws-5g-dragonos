@@ -1,0 +1,27 @@
+# Build artifacts and logs
+*.log
+*.pcap
+*.pcapng
+*.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Project runtime state
+*.pid
+*.lock
+
+# Generated HackRF transmit files (users generate these)
+*.bin
+*.iq

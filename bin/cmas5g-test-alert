@@ -1,0 +1,12 @@
+#!/bin/bash
+# cmas5g-test-alert — broadcast an RMT "THIS IS A TEST" CMAS alert ON AIR
+# (message id 4378).  This TRANSMITS RF: it goes through the cmas5g-start
+# Faraday-cage confirmation gate (type YES, or -y / CMAS_ASSUME_CAGE=1).
+# For the safe no-RF test suite use cmas5g-test instead.
+set -u
+case "${1:-}" in
+  -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
+esac
+CMAS_BIN="$(dirname "$(readlink -f "$0")")"
+exec "$CMAS_BIN/cmas5g-start" -t test \
+  -m "CMAS TEST MESSAGE - DRAGONOS"

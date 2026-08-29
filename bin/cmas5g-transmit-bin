@@ -1,0 +1,20 @@
+#!/bin/bash
+# cmas5g-transmit-bin — transmit a pre-generated HackRF .bin file in a loop.
+#
+# Usage:
+#   cmas5g-transmit-bin
+#   cmas5g-transmit-bin /path/to/file.bin
+#   cmas5g-transmit-bin /path/to/file.bin -f 1952000000 -s 11520000
+#
+# Thin wrapper around scripts/transmit_hackrf_bin.sh.
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+
+# Re-exec under sudo if not root.
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo -E "$0" "$@"
+fi
+
+exec "$SCRIPT_DIR/../scripts/transmit_hackrf_bin.sh" "$@"

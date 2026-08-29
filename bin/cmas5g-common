@@ -1,0 +1,384 @@
+#!/bin/bash
+# cmas5g-common — shared helpers for cmas-pws-5g-dragonos bin scripts.
+
+# BASH_SOURCE, not $0: this file is sourced, so $0 would point at the caller.
+CMAS_HOME="${CMAS_HOME:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)}"
+. "$CMAS_HOME/scripts/cmas5g_common.sh"
+
+CMAS_TEMPLATE="$CMAS_HOME/config/gnb_cmas.yml.template"
+CMAS_ACTIVE_CFG="${CMAS_ACTIVE_CFG:-/tmp/cmas_gnb_active.yml}"
+CMAS_GNB_LOG="${CMAS_GNB_LOG:-/tmp/gnb_cmas_5g.log}"
+CMAS_GNB_STDOUT="${CMAS_GNB_STDOUT:-/tmp/cmas_gnb_stdout.log}"
+# OCUDU gNB binary: $OCUDU_GNB env override wins; otherwise the first
+# executable in the chain — source-build wrapper, DragonOS deb, or build tree.
+cmas_detect_ocudu_gnb() {
+  local cand
+  for cand in /usr/local/bin/ocudu-gnb /usr/bin/gnb /usr/src/ocudu/build/apps/gnb/gnb; do
+    [ -x "$cand" ] && { echo "$cand"; return 0; }
+  done
+  return 1
+}
+OCUDU_GNB="${OCUDU_GNB:-$(cmas_detect_ocudu_gnb || echo /usr/local/bin/ocudu-gnb)}"
+# Ella Core: $ELLA_DIR env override (source layout) or the deb layout paths.
+ELLA_DIR="${ELLA_DIR:-/usr/src/ella-core}"
+ELLA_DEB_BIN="${ELLA_DEB_BIN:-/usr/bin/ella-core}"
+ELLA_DEB_CONFIG="${ELLA_DEB_CONFIG:-/etc/ella/core.yaml}"
+ELLA_LOG="${ELLA_LOG:-/tmp/ella-core.log}"
+# ZMQ-mode helpers: pidfiles (kill by recorded pid, never by fragile pkill -f
+# patterns) + logs for the null-uplink feeder and the ZMQ->HackRF bridge.
+CMAS_FEEDER_PIDFILE="${CMAS_FEEDER_PIDFILE:-/tmp/cmas5g_ul_feeder.pid}"
+CMAS_FEEDER_LOG="${CMAS_FEEDER_LOG:-/tmp/cmas5g_ul_feeder.log}"
+CMAS_BRIDGE_PIDFILE="${CMAS_BRIDGE_PIDFILE:-/tmp/cmas5g_bridge.pid}"
+CMAS_BRIDGE_LOG="${CMAS_BRIDGE_LOG:-/tmp/cmas_hackrf_5g.log}"
+# hackrf_tx_5g.sh records the bridge pid here (see its run section)
+export CMAS_BRIDGE_PIDFILE
+# gNB pidfile: cmas_start_gnb records the real gNB pid here so cmas_stop_gnb
+# kills by pid (with a /proc cmdline guard) instead of a system-wide pkill.
+CMAS_GNB_PIDFILE="${CMAS_GNB_PIDFILE:-/tmp/cmas5g_gnb.pid}"
+
+cmas_err()  { echo "cmas: $*" >&2; }
+cmas_info() { echo "cmas: $*"; }
+
+cmas_need_root() {
+  if [ "$(id -u)" -ne 0 ]; then
+    cmas_err "must run as root (try: sudo $0 $*)"
+    exit 1
+  fi
+}
+
+cmas_gnb_pid() {
+  # comm is "gnb" (build path) or "ocudu-gnb" (installed path); avoid head masking pgrep status
+  local p
+  p=$( { pgrep -x gnb; pgrep -x ocudu-gnb; } | head -1 )
+  [ -n "$p" ] && echo "$p"
+}
+
+# True when a HackRF is actually usable (tools installed AND a device answers).
+# Same detection the TX bridge (hackrf/hackrf_tx_5g.sh) uses for null-sink mode.
+cmas_hackrf_present() {
+  command -v hackrf_transfer >/dev/null 2>&1 || return 1
+  hackrf_info >/dev/null 2>&1
+}
+
+cmas_rf_banner() {
+  printf "%b\n" "${RED}┌────────────────────────────────────────────────────────────────┐"
+  printf "%b\n"  "│  RF TRANSMISSION — Faraday cage / authorization REQUIRED       │"
+  printf "%b\n"  "│  PWS alerts are unauthenticated: every phone that camps on     │"
+  printf "%b\n"  "│  this cell WILL display them.  Transmit only inside a closed   │"
+  printf "%b\n"  "│  Faraday cage, or on spectrum you are licensed to use.         │"
+  printf "%b\n"  "└────────────────────────────────────────────────────────────────┘${NC}"
+}
+
+# cmas_confirm_rf RF_MODE ASSUME_YES — the typed transmit gate, run before any
+# gNB start.  Returns 0 to proceed.  Auto-passes ONLY when nothing can
+# radiate: zmq mode with no HackRF attached (the bridge drains to null).
+# uhd always radiates, and zmq WITH a HackRF radiates too, so both are gated.
+cmas_confirm_rf() {
+  local rf_mode="$1" assume_yes="$2" ans
+  if [ "$rf_mode" = "zmq" ] && ! cmas_hackrf_present; then
+    cmas_info "zmq mode, no HackRF attached — null-sink, nothing radiates (RF gate auto-passed)"
+    return 0
+  fi
+  if [ "$assume_yes" = "1" ] || [ "${CMAS_ASSUME_CAGE:-0}" = "1" ]; then
+    cmas_rf_banner
+    if [ "$assume_yes" = "1" ]; then
+      cmas_info "transmit confirmed non-interactively (--yes)"
+    else
+      cmas_info "transmit confirmed non-interactively (CMAS_ASSUME_CAGE=1)"
+    fi
+    return 0
+  fi
+  if [ ! -t 0 ]; then
+    cmas_err "refusing to transmit: no TTY for the confirmation prompt"
+    cmas_err "re-run interactively, or bypass with -y/--yes or CMAS_ASSUME_CAGE=1"
+    return 1
+  fi
+  cmas_rf_banner
+  read -rp "Type YES to transmit: " ans || { echo; return 1; }
+  if [ "$ans" != "YES" ]; then
+    cmas_err "aborted — not transmitting (state was saved; nothing is on air)"
+    return 1
+  fi
+  return 0
+}
+
+cmas_ensure_netns() {
+  if ! ip netns list | grep -qw n3ns; then
+    cmas_info "creating n3ns namespace + veth pair"
+    ip netns add n3ns || return 1
+    ip link add n3-upf-veth type veth peer name n3-ran-veth || return 1
+    ip link set n3-ran-veth netns n3ns || return 1
+    ip addr add 10.202.0.3/24 dev n3-upf-veth || return 1
+    ip -n n3ns addr add 10.202.0.5/24 dev n3-ran-veth || return 1
+    ip -n n3ns link set lo up || return 1
+    ip -n n3ns link set dev n3-ran-veth up || return 1
+    ip link set dev n3-upf-veth up || return 1
+    # firewall: allow N2 SCTP in from the veth peer
+    iptables -C INPUT -i n3-upf-veth -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i n3-upf-veth -j ACCEPT
+    nft list chain inet filter forward >/dev/null 2>&1 && {
+      nft add rule inet filter forward iifname "n3-upf-veth" accept 2>/dev/null
+      nft add rule inet filter forward oifname "n3-upf-veth" accept 2>/dev/null
+    }
+  fi
+  return 0
+}
+
+# Match the Ella Core process itself; a bare 'pgrep -f ella-core' also matches
+# things like 'tail -f /tmp/ella-core.log' and falsely reports it as running.
+cmas_ella_running() { pgrep -f '(^|/)ella-core( |$)' >/dev/null 2>&1; }
+
+cmas_ensure_ella() {
+  cmas_ella_running && return 0
+  if [ -x "$ELLA_DIR/ella-core" ]; then
+    # source-build layout: config sits beside the binary
+    cmas_info "starting Ella Core (source layout: $ELLA_DIR)"
+    (cd "$ELLA_DIR" && nohup ./ella-core -config core.yaml > "$ELLA_LOG" 2>&1 &)
+    sleep 6
+  elif [ -x "$ELLA_DEB_BIN" ]; then
+    # DragonOS deb layout: systemd unit when systemd is usable, else direct start
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+      cmas_info "starting Ella Core (deb layout: systemctl start ella-core)"
+      systemctl start ella-core || { cmas_err "systemctl start ella-core failed"; return 1; }
+      sleep 6
+    else
+      [ -f "$ELLA_DEB_CONFIG" ] || { cmas_err "Ella deb layout but no config at $ELLA_DEB_CONFIG"; return 1; }
+      cmas_info "starting Ella Core (deb layout: $ELLA_DEB_BIN -config $ELLA_DEB_CONFIG)"
+      nohup "$ELLA_DEB_BIN" -config "$ELLA_DEB_CONFIG" > "$ELLA_LOG" 2>&1 &
+      sleep 6
+    fi
+  else
+    cmas_err "Ella Core not running and no binary at $ELLA_DIR/ella-core or $ELLA_DEB_BIN"
+    return 1
+  fi
+  if ! cmas_ella_running; then
+    cmas_err "Ella Core failed to start — see $ELLA_LOG (deb/systemd: journalctl -u ella-core)"
+    return 1
+  fi
+  return 0
+}
+
+# True when a B2xx radio is actually attached: Ettus idVendor 2500 AND the
+# B200/B210/B205mini idProduct 0020/0021/0022 (other 2500 devices — X300 etc —
+# must not be touched).  /sys is authoritative for USB devices; uhd_find_devices
+# would also work but takes seconds to scan.
+cmas_b2xx_present() {
+  local d
+  for d in /sys/bus/usb/devices/*; do
+    [ -f "$d/idVendor" ] && [ "$(cat "$d/idVendor" 2>/dev/null)" = "2500" ] || continue
+    case "$(cat "$d/idProduct" 2>/dev/null)" in 0020|0021|0022) return 0 ;; esac
+  done
+  return 1
+}
+
+cmas_usb_reset_b210() {
+  # recover a degraded B2xx USB link without replugging (idProduct-gated: only
+  # B200/B210/B205mini are re-enumerated, never other Ettus 2500 devices)
+  local d
+  for d in /sys/bus/usb/devices/*; do
+    [ -f "$d/idVendor" ] && [ "$(cat "$d/idVendor" 2>/dev/null)" = "2500" ] || continue
+    case "$(cat "$d/idProduct" 2>/dev/null)" in 0020|0021|0022) ;; *) continue ;; esac
+    cmas_info "USB re-enumerating B2xx at $d"
+    echo 0 > "$d/authorized"; sleep 2; echo 1 > "$d/authorized"; sleep 4
+  done
+}
+
+# _cmas_pid_is PID NEEDLE — true if PID is alive and its cmdline contains
+# NEEDLE.  Guards pidfile kills against recycled pids (pidfiles live in /tmp).
+_cmas_pid_is() {
+  [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null || return 1
+  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -qF "$2"
+}
+
+# _cmas_pid_is_gnb PID — true if PID is alive and is a gNB process.  Matches
+# the binary invocation ('.../gnb -c ...', '.../ocudu-gnb -c ...'), so a
+# recycled pid running e.g. 'tail -f /tmp/gnb_cmas_5g.log' is NOT killed.
+_cmas_pid_is_gnb() {
+  [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null || return 1
+  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -qE '(^|/)(ocudu-)?gnb( |$)'
+}
+
+# cmas_cfg_zmq_arg CFG KEY — print KEY's value out of device_args (e.g.
+# rx_port -> tcp://127.0.0.1:2001); empty for non-zmq configs.
+cmas_cfg_zmq_arg() {
+  sed -n "s/.*$2=\([^,[:space:]]*\).*/\1/p" "$1" 2>/dev/null | head -1
+}
+
+cmas_start_ul_feeder() {
+  # ZMQ radio only: the gNB is a REQ client on rx_port and its lower PHY
+  # blocks in receive() with nothing serving it (DL stalls); an UNPACED
+  # feeder is just as bad ('Real-time failure in RF: overflow' floods).
+  # hackrf/zmq_ul_feeder.py answers every request with complex64 zero frames,
+  # paced at real time like a real SDR's sample clock.  No-op for uhd configs.
+  local cfg="$1" rx_port srate samples pid
+  rx_port=$(cmas_cfg_zmq_arg "$cfg" rx_port)
+  [ -n "$rx_port" ] || return 0
+  cmas_stop_ul_feeder  # one feeder per box; clear a stale one first
+  srate=$(sed -n 's/^  srate:[[:space:]]*\([0-9.]*\).*/\1/p' "$cfg" | head -1)
+  srate="${srate:-11.52}"
+  samples=$(awk -v s="$srate" 'BEGIN{printf "%d", s*1000}')  # 1 ms of complex64 zeros
+  cmas_info "starting null-uplink feeder on $rx_port (paced at ${srate} Msps, $samples samples/reply)"
+  nohup ip netns exec n3ns python3 "$CMAS_HOME/hackrf/zmq_ul_feeder.py" \
+      -p "$rx_port" -s "${srate}e6" --samples "$samples" \
+      > "$CMAS_FEEDER_LOG" 2>&1 &
+  pid=$!
+  echo "$pid" > "$CMAS_FEEDER_PIDFILE"
+  sleep 1
+  if ! _cmas_pid_is "$pid" zmq_ul_feeder; then
+    cmas_err "UL feeder failed to start — see $CMAS_FEEDER_LOG"
+    return 1
+  fi
+  return 0
+}
+
+cmas_stop_ul_feeder() {
+  local pid=""
+  [ -f "$CMAS_FEEDER_PIDFILE" ] && pid=$(cat "$CMAS_FEEDER_PIDFILE" 2>/dev/null)
+  if _cmas_pid_is "$pid" zmq_ul_feeder; then
+    cmas_info "stopping null-uplink feeder (pid $pid)"
+    kill "$pid" 2>/dev/null
+    for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 0.3; done
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  # backstop for feeders started before pidfiles existed; the [z]-escaped
+  # pattern cannot match this shell's own cmdline (pkill -f self-match hazard)
+  pkill -f "[z]mq_ul_feeder.py" 2>/dev/null || true
+  rm -f "$CMAS_FEEDER_PIDFILE"
+}
+
+cmas_stop_hackrf_bridge() {
+  local pid=""
+  [ -f "$CMAS_BRIDGE_PIDFILE" ] && pid=$(cat "$CMAS_BRIDGE_PIDFILE" 2>/dev/null)
+  if _cmas_pid_is "$pid" zmq_to_hackrf_pipe; then
+    cmas_info "stopping ZMQ->HackRF bridge (pid $pid)"
+    kill "$pid" 2>/dev/null
+    for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 0.3; done
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  pkill -f "[z]mq_to_hackrf_pipe.py" 2>/dev/null || true
+  rm -f "$CMAS_BRIDGE_PIDFILE"
+  if pgrep -x hackrf_transfer >/dev/null 2>&1; then
+    cmas_info "stopping hackrf_transfer"
+    pkill -x hackrf_transfer 2>/dev/null || true
+    for _ in $(seq 1 10); do pgrep -x hackrf_transfer >/dev/null 2>&1 || break; sleep 0.5; done
+    pkill -9 -x hackrf_transfer 2>/dev/null || true
+  fi
+  # the hackrf_tx_5g.sh wrapper exits by itself once its pipeline is dead
+}
+
+cmas_start_gnb() {
+  local cfg="$1"
+  if cmas_gnb_pid >/dev/null; then
+    cmas_err "ocudu-gnb already running (pid $(cmas_gnb_pid)) — use cmas5g-restart"
+    return 1
+  fi
+  cmas_info "starting gNB with $cfg"
+  # ZMQ radio: the paced null-uplink feeder must serve rx_port BEFORE the gNB
+  # connects (no-op when the config carries no rx_port, i.e. uhd mode)
+  cmas_start_ul_feeder "$cfg" || return 1
+  # ZMQ radio: start the tx_port drain BEFORE the gNB.  The bridge's REQ
+  # connects async and its request queues until the gNB binds, so the drain
+  # exists from the very first sample.  A late drain lets the TX circular
+  # buffer fill: transmit_samples() then spins in its overflow retry, the
+  # lower PHY wedges for good, and the gNB floods 'Real-time failure in RF:
+  # overflow' while serving no frames at all.
+  local zmq=0
+  if [ "${CMAS_SKIP_HACKRF_BRIDGE:-0}" != "1" ] && grep -v '^#' "$cfg" | grep -q "tx_port="; then
+    zmq=1
+    cmas_start_hackrf_bridge || cmas_err "bridge launch failed — gNB continues; see $CMAS_BRIDGE_LOG"
+  fi
+  # stdbuf: the gNB's stdout is block-buffered when redirected to a file, so
+  # the "N2: Connection to AMF" line would only flush at exit — line-buffer it
+  # so the wait loop below and cmas5g-verify can see it while the gNB runs.
+  nohup ip netns exec n3ns stdbuf -oL -eL "$OCUDU_GNB" -c "$cfg" > "$CMAS_GNB_STDOUT" 2>&1 &
+  # wait for the process + N2 (replaces the fixed 12 s sleep that used to
+  # delay the bridge start)
+  local n=0 gone=0
+  while [ "$n" -lt 20 ]; do
+    grep -q "N2: Connection to AMF" "$CMAS_GNB_STDOUT" 2>/dev/null && break
+    if cmas_gnb_pid >/dev/null; then
+      gone=0
+    else
+      gone=$((gone+1)); [ "$gone" -ge 6 ] && break
+    fi
+    sleep 1; n=$((n+1))
+  done
+  if ! cmas_gnb_pid >/dev/null; then
+    cmas_err "gNB failed to start — last output:"
+    tail -8 "$CMAS_GNB_STDOUT" >&2
+    [ "$zmq" -eq 1 ] && { cmas_stop_hackrf_bridge; cmas_stop_ul_feeder; }
+    rm -f "$CMAS_GNB_PIDFILE"
+    return 1
+  fi
+  # Record the real gNB pid for pidfile-based stop.  Use the pid found by name,
+  # not $! — the nohup/ip-netns-exec/stdbuf layering makes $! unreliable.
+  cmas_gnb_pid > "$CMAS_GNB_PIDFILE"
+  if grep -q "N2: Connection to AMF" "$CMAS_GNB_STDOUT" 2>/dev/null; then
+    cmas_info "gNB up, N2 connected to Ella AMF"
+  else
+    cmas_err "gNB up but N2 not connected yet — check $CMAS_GNB_STDOUT"
+  fi
+  return 0
+}
+
+cmas_stop_gnb() {
+  local pid="" did_pidfile=0
+  [ -f "$CMAS_GNB_PIDFILE" ] && pid=$(cat "$CMAS_GNB_PIDFILE" 2>/dev/null)
+  if _cmas_pid_is_gnb "$pid"; then
+    # preferred path: kill exactly the gNB we started, verified via /proc cmdline
+    did_pidfile=1
+    cmas_info "stopping gNB (pid $pid, from pidfile)"
+    kill "$pid" 2>/dev/null
+    for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    kill -9 "$pid" 2>/dev/null || true
+    for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  fi
+  if cmas_gnb_pid >/dev/null; then
+    # gNB still alive: no usable pidfile (foreign/older start) or the pid kill
+    # failed.  Last resort, system-wide — warn loudly, this can hit other gNBs.
+    cmas_err "WARNING: falling back to system-wide pkill -x gnb/ocudu-gnb (no usable gNB pidfile)"
+    cmas_info "stopping gNB (pid $(cmas_gnb_pid))"
+    pkill -x gnb 2>/dev/null; pkill -x ocudu-gnb 2>/dev/null
+    for _ in $(seq 1 20); do
+      cmas_gnb_pid >/dev/null || break
+      sleep 0.5
+    done
+    pkill -9 -x gnb 2>/dev/null; pkill -9 -x ocudu-gnb 2>/dev/null
+    for _ in $(seq 1 10); do
+      cmas_gnb_pid >/dev/null || break
+      sleep 0.5
+    done
+  elif [ "$did_pidfile" -eq 0 ]; then
+    cmas_info "gNB not running"
+  fi
+  rm -f "$CMAS_GNB_PIDFILE"
+  # stop the ZMQ helpers too (pidfile-based; no-op when they are not running)
+  cmas_stop_hackrf_bridge
+  cmas_stop_ul_feeder
+  cmas_gnb_pid >/dev/null && { cmas_err "could not stop gNB"; return 1; }
+  return 0
+}
+
+cmas_start_hackrf_bridge() {
+  # launch the ZMQ -> HackRF TX bridge; args default to the saved state
+  local band="${1:-$(state_get BAND)}" arfcn="${2:-$(state_get DL_ARFCN)}"
+  local bw="${3:-$(state_get BW)}" srate="${4:-$(state_get SRATE)}"
+  cmas_info "launching HackRF bridge for ${band} ${bw} MHz"
+  "$CMAS_HOME/hackrf/hackrf_tx_5g.sh" \
+    --band "$band" --arfcn "$arfcn" --bw "$bw" --srate "$srate" \
+    >"$CMAS_BRIDGE_LOG" 2>&1 &
+  local wrapper_pid=$! bpid="" i
+  # healthy as soon as the bridge records its pidfile (hackrf_tx_5g.sh may
+  # first spend up to WAIT_ZMQ seconds waiting for the gNB port).  Without a
+  # HackRF attached the bridge runs in null-sink mode, so do NOT require
+  # hackrf_transfer here.
+  for i in $(seq 1 20); do
+    [ -f "$CMAS_BRIDGE_PIDFILE" ] && bpid=$(cat "$CMAS_BRIDGE_PIDFILE" 2>/dev/null)
+    _cmas_pid_is "$bpid" zmq_to_hackrf_pipe && return 0
+    is_hackrf_running && return 0
+    kill -0 "$wrapper_pid" 2>/dev/null || break
+    sleep 1
+  done
+  cmas_err "HackRF bridge failed to start; see $CMAS_BRIDGE_LOG"
+  tail -8 "$CMAS_BRIDGE_LOG" >&2
+  return 1
+}

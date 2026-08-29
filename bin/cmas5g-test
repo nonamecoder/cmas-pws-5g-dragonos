@@ -1,0 +1,11 @@
+#!/bin/bash
+# cmas5g-test — run the SAFE test suite (no RF, no hardware): generator unit
+# tests, the validate-before-persist state test, and the software-only ZMQ
+# end-to-end harness (tests/zmq_verify_5g.sh — null-sink, nothing radiates;
+# full PASS needs sudo).  Extra args go to tests/run-tests.sh (--unit/--e2e).
+# For the live on-air RMT test alert use cmas5g-test-alert (transmits!).
+set -u
+case "${1:-}" in
+  -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
+esac
+exec "$(dirname "$(readlink -f "$0")")/../tests/run-tests.sh" "$@"

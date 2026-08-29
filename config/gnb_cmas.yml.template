@@ -1,0 +1,66 @@
+# OCUDU gNB config template for cmas-pws-5g-dragonos
+# Rendered by scripts/gen_cmas_config.py into /tmp/cmas_gnb_active.yml
+# (override: CMAS_ACTIVE_CFG).  Edit RF/network defaults HERE; alert content,
+# band and serial fields are substituted per run via the {{PLACEHOLDER}}s.
+#
+# gNB binary (dual layout, auto-detected by the cmas5g-* wrappers):
+#   DragonOS Resolute (ocudu deb) : /usr/bin/gnb
+#   source build                  : /usr/local/bin/ocudu-gnb
+#   override with the OCUDU_GNB env var.
+#
+# Logs: the log: section below writes /tmp/gnb_cmas_5g.log (the wrappers'
+#       CMAS_GNB_LOG default - keep the two in sync); gNB stdout/stderr goes
+#       to /tmp/cmas_gnb_stdout.log.
+# ZMQ RF mode (HackRF): device_args carries tx_port=tcp://127.0.0.1:2000
+#       (REP); hackrf/hackrf_tx_5g.sh reads the port from the rendered config.
+#       Gains come out as 0/0 for zmq — OCUDU's zmq radio rejects any channel
+#       gain > 0 dB ('Channel gain must be <= 0.0 dB'); uhd defaults to 70/40
+#       (override with --tx-gain/--rx-gain; raise to 80/50 for B210 bench use).
+#
+# Band {{BAND}}, dl_arfcn {{DL_ARFCN}}, {{BW}} MHz, {{SCS}} kHz SCS, PLMN {{PLMN}}, RF={{RF_MODE}}.
+
+cu_cp:
+  amf:
+    addrs: 10.202.0.3
+    port: 38412
+    bind_addrs: 10.202.0.5
+    supported_tracking_areas:
+      - tac: 1
+        plmn_list:
+          - plmn: "{{PLMN}}"
+            tai_slice_support_list:
+              - sst: 1
+
+cu_up:
+  ngu:
+    socket:
+      - bind_addr: 10.202.0.5
+
+ru_sdr:
+  device_driver: {{DEVICE_DRIVER}}
+  device_args: {{DEVICE_ARGS}}
+{{CLOCK_LINE}}  srate: {{SRATE}}
+  tx_gain: {{TX_GAIN}}
+  rx_gain: {{RX_GAIN}}
+
+cell_cfg:
+  dl_arfcn: {{DL_ARFCN}}
+  band: {{BAND}}
+  channel_bandwidth_MHz: {{BW}}
+  common_scs: {{SCS}}
+  plmn: "{{PLMN}}"
+  tac: 1
+  pci: 1
+{{CELL_EXTRAS}}
+
+  # ---------------- PWS broadcast ----------------
+  # si_sched_info is MANDATORY: a SIB only goes on air if it is mapped here
+  # AND its cmas:/etws: content block exists (the generator emits both).
+  sib:
+    si_sched_info:
+{{ALERT_SI_SCHED}}
+{{ALERT_BLOCK}}
+
+log:
+  filename: /tmp/gnb_cmas_5g.log
+  all_level: info
